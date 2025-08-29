@@ -17,7 +17,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/tokamak-network/DRB-node/logger"
 	"github.com/tokamak-network/DRB-node/pkg/constants"
-	"github.com/tokamak-network/DRB-node/pkg/fallback_ethclient"
 	"github.com/tokamak-network/DRB-node/utils"
 )
 
@@ -25,16 +24,27 @@ var (
 	ErrTransactionFailed = errors.New("transaction failed")
 )
 
+type EthClient interface {
+    NetworkID(ctx context.Context) (*big.Int, error)
+    PendingNonceAt(ctx context.Context, account common.Address) (uint64, error)
+    EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint64, error)
+    SuggestGasTipCap(ctx context.Context) (*big.Int, error)
+    SuggestGasPrice(ctx context.Context) (*big.Int, error)
+    SendTransaction(ctx context.Context, tx *types.Transaction) error
+    TransactionReceipt(ctx context.Context, tx *types.Transaction) (*types.Receipt, error)
+	CallContract(ctx context.Context, msg ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
+}
+
 var ActivatedOperators = make([]common.Address, 0)
 
 // Smart contract call helper function
-func CallSmartContract(fallbackEthClient *fallback_ethclient.FallbackRPCClient, parsedABI abi.ABI, method string, contractAddress common.Address, params ...interface{}) (interface{}, error) {
+func CallSmartContract(ethClient EthClient, parsedABI abi.ABI, method string, contractAddress common.Address, params ...interface{}) (interface{}, error) {
 	data, err := parsedABI.Pack(method, params...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to pack data for %s: %v", method, err)
 	}
 
-	result, err := fallbackEthClient.CallContract(context.Background(), ethereum.CallMsg{
+	result, err := ethClient.CallContract(context.Background(), ethereum.CallMsg{
 		To:   &contractAddress,
 		Data: data,
 	}, nil)
@@ -54,7 +64,7 @@ func CallSmartContract(fallbackEthClient *fallback_ethclient.FallbackRPCClient, 
 func ExecuteTransaction(
 	ctx context.Context,
 	client *utils.Client,
-	fallbackEthClient *fallback_ethclient.FallbackRPCClient,
+	ethClient EthClient,
 	functionName string,
 	amount *big.Int,
 	params ...interface{},
@@ -65,7 +75,7 @@ func ExecuteTransaction(
 
 	log.Infof("Preparing to execute %s...", functionName)
 
-	chainID, err := fallbackEthClient.NetworkID(ctx)
+	chainID, err := ethClient.NetworkID(ctx)
 	if err != nil {
 		log.Errorf("Failed to fetch network ID: %v", err)
 		return nil, nil, fmt.Errorf("failed to fetch network ID: %v", err)
@@ -77,7 +87,7 @@ func ExecuteTransaction(
 		return nil, nil, fmt.Errorf("failed to create authorized transactor: %v", err)
 	}
 
-	nonce, err := fallbackEthClient.PendingNonceAt(ctx, auth.From)
+	nonce, err := ethClient.PendingNonceAt(ctx, auth.From)
 	if err != nil {
 		log.Errorf("Failed to fetch nonce: %v", err)
 		return nil, nil, fmt.Errorf("failed to fetch nonce: %v", err)
@@ -102,7 +112,7 @@ func ExecuteTransaction(
 	attempt := 0
 
 	for attempt < maxAttempt {
-		estimateGas, err = fallbackEthClient.EstimateGas(ctx, callMsg)
+		estimateGas, err = ethClient.EstimateGas(ctx, callMsg)
 		if err != nil {
 			attempt++
 			log.Errorf("Gas estimation failed for %s, attempt %d: %v", functionName, attempt, err)
@@ -116,7 +126,7 @@ func ExecuteTransaction(
 	}
 	log.Infof("Transaction simulation successful, estimated gas: %d", estimateGas)
 
-	receipt, signedTx, err := sendWithRetry(ctx, fallbackEthClient, chainID, auth, client.ContractAddress, amount, packedData)
+	receipt, signedTx, err := sendWithRetry(ctx, ethClient, chainID, auth, client.ContractAddress, amount, packedData)
 	if err != nil {
 		log.Errorf("Failed to send the signed transaction: %v", err)
 		return nil, nil, fmt.Errorf("failed to send the signed transaction: %v", err)
@@ -128,7 +138,7 @@ func ExecuteTransaction(
 
 func sendWithRetry(
 	ctx context.Context,
-	client *fallback_ethclient.FallbackRPCClient,
+	ethClient EthClient,
 	chainID *big.Int,
 	auth *bind.TransactOpts,
 	toAddr common.Address,
@@ -149,12 +159,12 @@ func sendWithRetry(
 	maxRetries := 5 // Limit retries
 	retryCount := 0
 
-	priorityFee, err := client.SuggestGasTipCap(ctx)
+	priorityFee, err := ethClient.SuggestGasTipCap(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to suggest tip cap: %v", err)
 	}
 
-	baseFee, err := client.SuggestGasPrice(ctx)
+	baseFee, err := ethClient.SuggestGasPrice(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to suggest gas price: %v", err)
 	}
@@ -162,12 +172,12 @@ func sendWithRetry(
 	maxFeePerGas := new(big.Int).Add(baseFee, priorityFee)
 
 	for retryCount < maxRetries {
-		nonce, err := client.PendingNonceAt(ctx, auth.From)
+		nonce, err := ethClient.PendingNonceAt(ctx, auth.From)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get nonce: %v", err)
 		}
 
-		gasLimit, err := client.EstimateGas(ctx, callMsg)
+		gasLimit, err := ethClient.EstimateGas(ctx, callMsg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to estimate gas: %v", err)
 		}
@@ -200,7 +210,7 @@ func sendWithRetry(
 		}
 
 		// Send
-		err = client.SendTransaction(ctx, signedTx)
+		err = ethClient.SendTransaction(ctx, signedTx)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to send tx: %v", err)
 		}
@@ -212,7 +222,7 @@ func sendWithRetry(
 		timeout := blockTime * 5 // wait for 5 blocks
 
 		// Wait for receipt
-		receipt, err := waitForTransactionSuccess(ctx, client, signedTx, timeout)
+		receipt, err := waitForTransactionSuccess(ctx, ethClient, signedTx, timeout)
 		if err != nil {
 			if errors.Is(err, ErrTransactionFailed) {
 				// If transaction failed, return the error
@@ -239,7 +249,7 @@ func sendWithRetry(
 	return nil, nil, fmt.Errorf("unexpected end of retry loop")
 }
 
-func waitForTransactionSuccess(ctx context.Context, client *fallback_ethclient.FallbackRPCClient, tx *types.Transaction, timeout time.Duration) (*types.Receipt, error) {
+func waitForTransactionSuccess(ctx context.Context, ethClient EthClient, tx *types.Transaction, timeout time.Duration) (*types.Receipt, error) {
 	log.Printf("Waiting for transaction %s to be mined...", tx.Hash().Hex())
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -253,7 +263,7 @@ func waitForTransactionSuccess(ctx context.Context, client *fallback_ethclient.F
 			return nil, fmt.Errorf("transaction %s stuck in mempool after %s", tx.Hash().Hex(), timeout)
 		case <-ticker.C:
 			log.Printf("Checking transaction %s status...", tx.Hash().Hex())
-			receipt, err := client.TransactionReceipt(ctx, tx)
+			receipt, err := ethClient.TransactionReceipt(ctx, tx)
 			if err != nil {
 				if err == ethereum.NotFound {
 					continue // still pending
@@ -274,7 +284,7 @@ func waitForTransactionSuccess(ctx context.Context, client *fallback_ethclient.F
 	}
 }
 
-func GetActivatedOperators(fallbackEthClient *fallback_ethclient.FallbackRPCClient) ([]common.Address, error) {
+func GetActivatedOperators(ethClient EthClient) ([]common.Address, error) {
 	var activatedOperators []common.Address
 	abiFilePath := "contract/abi/Commit2RevealDRB.json"
 	parsedABI, err := utils.LoadContractABI(abiFilePath)
@@ -289,7 +299,7 @@ func GetActivatedOperators(fallbackEthClient *fallback_ethclient.FallbackRPCClie
 
 	contractAddress := common.HexToAddress(contractAddressStr)
 
-	result, err := CallSmartContract(fallbackEthClient, parsedABI, "getActivatedOperators", contractAddress)
+	result, err := CallSmartContract(ethClient, parsedABI, "getActivatedOperators", contractAddress)
 	if err != nil {
 		log.Printf("Failed to fetch activated operators: %v", err)
 		return activatedOperators, err
@@ -298,9 +308,9 @@ func GetActivatedOperators(fallbackEthClient *fallback_ethclient.FallbackRPCClie
 	return activatedOperators, nil
 }
 
-func UpdateActivatedOperators(fallbackEthClient *fallback_ethclient.FallbackRPCClient) {
+func UpdateActivatedOperators(ethClient EthClient) {
 	var err error
-	ActivatedOperators, err = GetActivatedOperators(fallbackEthClient)
+	ActivatedOperators, err = GetActivatedOperators(ethClient)
 	if err != nil {
 		log.Printf("Error updating ActivatedOperators: %v", err)
 	}
